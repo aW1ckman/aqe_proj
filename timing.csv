@@ -1,0 +1,11 @@
+time,tag,seconds,advisoryPartitionSizeInBytes,skewedPartitionThresholdInBytes,skewedPartitionFactor,autoBroadcastJoinThreshold,coalesced,skew_split,broadcast_join,sort_merge_join
+2026-12-01T14:47:28,warmup0,7.427,67108864,268435456,5.0,,True,True,False,True
+2026-12-01T14:47:32,warmup1,3.996,67108864,268435456,5.0,,True,True,False,True
+2026-12-01T14:47:36,default0,3.581,67108864,268435456,5.0,,True,True,False,True
+2026-12-01T14:47:40,default1,3.49,67108864,268435456,5.0,,True,True,False,True
+2026-12-01T14:47:44,default2,3.745,67108864,268435456,5.0,,True,True,False,True
+2026-12-01T14:47:49,bo1,4.237,9834447,31718894,8,1463053,True,True,False,True
+2026-12-01T14:47:53,bo2,3.727,111157149,3084218,17,2366000,True,True,False,True
+2026-12-01T14:47:56,bo3,3.694,40946166,81020839,10,24024282,True,True,False,True
+2026-12-01T14:48:01,bo4,3.727,41109428,108024344,9,28661367,True,True,False,True
+2026-12-01T14:48:05,best_rerun0,3.709,40946166,81020839,10,24024282,True,True,False,True
