@@ -1,11 +1,9 @@
 import gc
-
-from pyspark.sql import SparkSession
-from pyspark.conf import SparkConf
-from pyspark.sql import functions as sf
-
 import os
 import time
+
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as sf
 
 
 def build_spark(conf_builder=None):
@@ -54,7 +52,7 @@ def conf_builder():
     spark.sql.adaptive.customCostEvaluatorClass (default: SimpleCostEvaluator)
     """
 
-    print(f"Altering spark.sql.adaptive.autoBroadcastJoinThreshold. Static default is 10mb")
+    print("Altering spark.sql.adaptive.autoBroadcastJoinThreshold. Static default is 10mb")
     c = {
         "spark.sql.adaptive.coalescePartitions.parallelismFirst": "false",
         "spark.sql.shuffle.partitions": "200",
@@ -64,7 +62,7 @@ def conf_builder():
 
 
 def log_to_bytes(n):
-    return str((round(2 ** float(n))))
+    return str(round(2 ** float(n)))
 
 def release_shuffle_files(s):
     gc.collect()
