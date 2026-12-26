@@ -1,6 +1,7 @@
 import csv
 import gc
 import os
+import random
 import time
 from datetime import datetime
 from pathlib import Path
@@ -181,6 +182,7 @@ def setup(fact, dim, s):
     fields = FIXED_FIELDS + list(stats.keys())
     stats.update(info)
     
+    t_star = stats["smallest_join_input_b"]
     default_stats(stats, s)
     
     with open(LOG_PATH, "w", newline="") as f:
@@ -189,7 +191,17 @@ def setup(fact, dim, s):
     
     write_csv(stats, LOG_PATH, fields)
     
-    return fields
+    return fields, t_star
+
+def warmup(fact, dim, s, thresholds, fields):
+    for t in thresholds:
+        s.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", t)
+        stats, info = run_job(fact, dim)
+        stats.update(info)
+        default_stats(stats, s)
+        write_csv(stats, LOG_PATH, fields)
+        release_shuffle_files(s)
+
 
 def default_stats(stats, s):
     stats["app_id"] = s.sparkContext.applicationId
@@ -209,6 +221,7 @@ def write_csv(stats, log_path, fields):
         w.writerow(stats)
 
 def main() -> None:
+    random.seed(40)
     s = build_spark(conf_builder)
     app_id = s.sparkContext.applicationId
     
@@ -221,29 +234,42 @@ def main() -> None:
     
     
     # Idea: use the warmup as a setup for the fields and finding t* (useful for step 4)
-    fields = setup(fact, dim, s)
+    # With t_star, i can set a few thresholds around the boundary and repeat them
+    # Should work for broadcast, will look at the rest later
+    fields, t_star = setup(fact, dim, s)
     
+    t_u = t_star - 1
+    t_o = t_star
     
-    for order, t in enumerate(range(18, 27)):
-        release_shuffle_files(s)
-        t = log_to_bytes(t)
-        s.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", t)
+    runs = [[t_u, t_o] for _ in range(15)]
+    for sub in runs:
+        random.shuffle(sub)
+    print(runs)
+    
+    warmup(fact, dim, s, [t_u, t_o], fields)
+    
+    order = 0
+    for repeat, thresholds in enumerate(runs):
+        for t in thresholds:
+            s.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", t)
+            stats, info = run_job(fact, dim)
+            stats.update(info)
+            stats["app_id"] = app_id
+            stats["order"] = order+1
+            stats["repeats"] = repeat
+            stats["warm_up"] = False
+            stats["broadcast_t"] = s.conf.get('spark.sql.adaptive.autoBroadcastJoinThreshold') # could also use t but this is direct
+            stats["wall_time"] = datetime.now().isoformat(timespec="seconds")
+            if stats["smallest_join_input_b"] == None:
+                stats["invalid"] = True
+            else:
+                stats["invalid"] = False
+            
+            write_csv(stats, LOG_PATH, fields)
+            release_shuffle_files(s)
+            order += 1
         
-        stats, info = run_job(fact, dim)
-        stats.update(info)
-        stats["app_id"] = app_id
-        stats["order"] = order+1
-        stats["repeats"] = 1
-        stats["warm_up"] = False
-        stats["broadcast_t"] = s.conf.get('spark.sql.adaptive.autoBroadcastJoinThreshold') # could also use t but this is direct
-        stats["wall_time"] = datetime.now().isoformat(timespec="seconds")
-        if stats["smallest_join_input_b"] == None:
-            stats["invalid"] = True
-        else:
-            stats["invalid"] = False
         
-        write_csv(stats, LOG_PATH, fields)
-        order += 1
     s.stop()
     # print(s.conf.get('spark.sql.adaptive.autoBroadcastJoinThreshold'))
     
