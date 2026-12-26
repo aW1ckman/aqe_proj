@@ -1,16 +1,21 @@
+import csv
 import gc
 import os
 import time
+from datetime import datetime
+from pathlib import Path
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as sf
-
-from pathlib import Path
 
 FIXED_VARS = {
     "event_dir": f"{Path(__file__).resolve().parents[2]}/tmp/spark_event",
     "temp_spark_dir": f"{Path(__file__).resolve().parents[2]}/tmp/spark_tmp"
 }
+
+# CSV row: run id, order, repeat, warm-up flag, thresholds set (int bytes), wall time, initial + final join type, AQEShuffleRead labels (coalesced / skewed / local), plan hash. Full plan text goes to its own file.
+FIXED_FIELDS = ["app_id", "query_id", "order", "repeats", "warm_up", "broadcast_t", "wall_time", "invalid", "runtime_s"]
+LOG_PATH = "broadcast_t.csv"
 
 
 def build_spark(conf_builder=None):
@@ -31,7 +36,6 @@ def build_spark(conf_builder=None):
     os.makedirs(event_dir, exist_ok=True)
     builder = builder.config("spark.local.dir", tmp_dir)
     builder = builder.config("spark.eventLog.dir", f"file://{event_dir}")
-    builder = builder.config("spark.history.fs.logDirectory", f"file://{event_dir}")
     if conf_builder:
         builder.config(map=conf_builder())
     return builder.getOrCreate()
@@ -84,8 +88,129 @@ def release_shuffle_files(s):
     s.sparkContext._jvm.System.gc()
     time.sleep(1)  # the cleaner runs asynchronously
 
+
+def run_job(fact, dim) -> tuple[dict, dict]:
+    
+    q = (
+        fact.join(dim, "key").groupBy("category")
+        .agg(sf.sum("value"), sf.count("*").alias("n"), sf.max(sf.length("pad")))
+    )
+    t0 = time.perf_counter()
+    rows = q.collect()
+    secs = time.perf_counter() - t0
+    print(len(rows))
+    
+    stats = extract_plan_stats(q)
+    info = {}
+    info["query_id"] =  q._jdf.queryExecution().queryId().toString()
+    info["runtime_s"] = round(secs, 3)
+    
+    return stats, info
+
+def extract_plan_stats(q):
+    t_star = extract_tstar(q._jdf.queryExecution().executedPlan().executedPlan().plan())
+    stats: dict[str, bool | int | None] = extract_plan(q._jdf.queryExecution().executedPlan().toString())
+    stats["smallest_join_input_b"] = t_star
+
+    return stats
+
+def extract_tstar(plan):
+    def traverse(plan, end_plans):
+        if plan.nodeName().endswith("QueryStage"):
+            if plan.nodeName() == "BroadcastQueryStage":
+                traverse(plan.plan(), end_plans)
+                return end_plans
+            end_plans.append(plan)
+            return end_plans
+        if plan.children().isEmpty():
+            return end_plans
+        it = plan.children().iterator()
+        i = 0
+        while it.hasNext():
+            i += 1
+            traverse(it.next(), end_plans)
+        return end_plans
+    
+    found = False
+    fail = False
+    branches = [plan]
+    t_star = None
+    while not found and not fail:
+        tmp_branches = []
+        for branch in branches:
+            tmp_branches.append(traverse(branch, []))
+        branches = []
+        for branch in tmp_branches:
+            if len(branch) == 2:
+                found = True
+                print(f"{branch[0].getRuntimeStatistics().sizeInBytes()}, {branch[1].getRuntimeStatistics().sizeInBytes()}")
+                t_star = min(branch[0].getRuntimeStatistics().sizeInBytes(), branch[1].getRuntimeStatistics().sizeInBytes())
+                break
+            else:
+                for b in branch:
+                    if b.getClass().getName().endswith("QueryStageExec"):
+                        branches.append(b.plan())
+        if not branches and not found:
+            fail = True
+    if fail:
+        print("No join was done")
+
+    return t_star
+
+def extract_plan(plan):
+    p = plan.split("== Initial Plan ==")
+    final = p[0]
+    initial = p[1]
+    stats: dict[str, bool | int | None] = {
+        "coalesced": "coalesced" in final,
+        "skew_split": "skew" in final.lower(),
+        "broadcast_join": "BroadcastHashJoin" in final,
+        "sort_merge_join": "SortMergeJoin" in final,
+        "shuffled_hash_join": "ShuffledHashJoin" in final,
+        "init_broadcast_join": "BroadcastHashJoin" in initial,
+        "init_sort_merge_join": "SortMergeJoin" in initial,
+        "init_shuffled_hash_join": "ShuffledHashJoin" in initial,
+    }
+    return stats
+
+def generate_csv(stats, *args, **kwargs):
+    pass
+
+def setup(fact, dim, s):
+    stats, info = run_job(fact, dim)
+    fields = FIXED_FIELDS + list(stats.keys())
+    stats.update(info)
+    
+    default_stats(stats, s)
+    
+    with open(LOG_PATH, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+    
+    write_csv(stats, LOG_PATH, fields)
+    
+    return fields
+
+def default_stats(stats, s):
+    stats["app_id"] = s.sparkContext.applicationId
+    stats["order"] = 0
+    stats["repeats"] = 1
+    stats["warm_up"] = True
+    stats["broadcast_t"] = s.conf.get('spark.sql.adaptive.autoBroadcastJoinThreshold') # could also use t but this is direct
+    stats["wall_time"] = datetime.now().isoformat(timespec="seconds")
+    if stats["smallest_join_input_b"] == None:
+        stats["invalid"] = True
+    else:
+        stats["invalid"] = False
+
+def write_csv(stats, log_path, fields):
+    with open(log_path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writerow(stats)
+
 def main() -> None:
     s = build_spark(conf_builder)
+    app_id = s.sparkContext.applicationId
     
     # df = s.range(20_000_000).selectExpr('id % 10 as k').groupBy('k').count()
     # df2 = s.range(2_000_000).selectExpr('id % 20 as f').groupBy('f').count()
@@ -93,83 +218,32 @@ def main() -> None:
     
     fact = s.read.parquet(os.path.join(data_dir, "fact"))
     dim = s.read.parquet(os.path.join(data_dir, "dim"))
-
-    print(f"{fact.schema}, {dim.schema}")
-    # fact.show()
-    # dim.show()
-    # shody warmup
-    # fact.join(dim, "key").groupBy("category").agg(sf.sum("value"), sf.count("*").alias("count"), sf.max(sf.length("dpad"))).collect()
     
-    def final_plan(plans):
-        for plan in plans:
-            pass
     
-    for n in range(18, 19):
+    # Idea: use the warmup as a setup for the fields and finding t* (useful for step 4)
+    fields = setup(fact, dim, s)
+    
+    
+    for order, t in enumerate(range(18, 27)):
         release_shuffle_files(s)
-        s.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", log_to_bytes(n))
-        t0 = time.perf_counter()
-        q = (
-            fact.join(dim, "key").groupBy("category")
-            .agg(sf.sum("value"), sf.count("*").alias("n"), sf.max(sf.length("pad")))
-        )
-        rows = q.collect()
-        print(len(rows))
-        secs = time.perf_counter() - t0
+        t = log_to_bytes(t)
+        s.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", t)
         
-        # Extract plan
-        plan = q._jdf.queryExecution().executedPlan().executedPlan().plan()# pyright: ignore[reportOptionalCall]
-        print(plan.getClass().getName())
-        def traverse(plan, end_plans):
-            print(plan.nodeName())
-            if plan.nodeName() == "ShuffleQueryStage":
-                end_plans.append(plan)
-                return end_plans
-            if plan.children().isEmpty():
-                return end_plans
-            it = plan.children().iterator()
-            while it.hasNext():
-                traverse(it.next(), end_plans)
-            return end_plans
-            
-        p_i1 = traverse(plan, [])
-        print("-----")
-        if p_i1:
-            l = p_i1[0]
-            p_i2 = traverse(l.plan(), [])
-            fact = p_i2[0].getRuntimeStatistics().sizeInBytes()
-            dim = p_i2[1].getRuntimeStatistics().sizeInBytes()
-            print(f"fact: {fact} dim: {dim}")
+        stats, info = run_job(fact, dim)
+        stats.update(info)
+        stats["app_id"] = app_id
+        stats["order"] = order+1
+        stats["repeats"] = 1
+        stats["warm_up"] = False
+        stats["broadcast_t"] = s.conf.get('spark.sql.adaptive.autoBroadcastJoinThreshold') # could also use t but this is direct
+        stats["wall_time"] = datetime.now().isoformat(timespec="seconds")
+        if stats["smallest_join_input_b"] == None:
+            stats["invalid"] = True
         else:
-            print("No ShuffleQueryStage found")
+            stats["invalid"] = False
         
-        #p = plan.children().apply(0).children().apply(0).children().apply(0).children().apply(0)
-        #p2 = p.plan().children().apply(0).children().apply(0).children().apply(0).children().apply(0)
-        # print(p.getRuntimeStatistics().simpleString())
-        # it = p2.children().iterator()
-        # while it.hasNext():
-        #     print("-_-_-_--_-_-_--_-_-_--_-_-_-")
-        #     print(it.next())
-        #     print("-_-_-_--_-_-_--_-_-_--_-_-_-")
-        # print("-------------")
-        # print(p2.nodeName())
-        
-        # plan = q._jdf.queryExecution().executedPlan().toString() # pyright: ignore[reportOptionalCall]
-        # p = plan.split("== Initial Plan ==")
-        # final = p[0]
-        # initial = p[1]
-        # stats = {
-        #     "coalesced": "coalesced" in final,
-        #     "skew_split": "skew" in final.lower(),
-        #     "broadcast_join": "BroadcastHashJoin" in final,
-        #     "sort_merge_join": "SortMergeJoin" in final,
-        #     "shuffled_hash_join": "ShuffledHashJoin" in final,
-        #     "init_broadcast_join": "BroadcastHashJoin" in initial,
-        #     "init_sort_merge_join": "SortMergeJoin" in initial,
-        #     "init_shuffled_hash_join": "ShuffledHashJoin" in initial,
-        # }
-        
-        # print(f"Broadcast: {s.conf.get('spark.sql.adaptive.autoBroadcastJoinThreshold')}, runtime_s: {secs}, ")
-        # print(stats)
+        write_csv(stats, LOG_PATH, fields)
+        order += 1
     s.stop()
     # print(s.conf.get('spark.sql.adaptive.autoBroadcastJoinThreshold'))
     
